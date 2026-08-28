@@ -69,7 +69,7 @@ def load(db_path, csv_path):
         reader = csv.DictReader(f)
 
         inserted = 0
-        for row in reader:
+        for row_num, row in enumerate(reader, start=1):
             patient_id = get_or_create_patient(
                 cur, row.get("Patient"), row.get("DoB"), row.get("Insurance ID")
             )
@@ -95,7 +95,8 @@ def load(db_path, csv_path):
             pat_resp = sum(v or 0 for v in (coinsurance, deductible, copay))
 
             row_hash = hashlib.sha256(
-                (source_file + "|" + "|".join((row.get(k) or "").strip() for k in reader.fieldnames)).encode("utf-8")
+                (source_file + "|" + str(row_num) + "|" +
+                 "|".join((row.get(k) or "").strip() for k in reader.fieldnames)).encode("utf-8")
             ).hexdigest()
 
             cur.execute(

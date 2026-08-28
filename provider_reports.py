@@ -1,8 +1,9 @@
 """Generate one PDF service-charge reimbursement statement per provider,
-covering billed procedures whose date of service falls in a user-specified
-period. Run with: python provider_reports.py [db_path]
+covering billed procedures whose date of service (or payment date) falls
+in a user-specified period. Run with: python provider_reports.py [db_path]
 """
 import calendar
+import csv
 import os
 import re
 import sqlite3
@@ -23,17 +24,36 @@ REPORT_TITLE = "Service Charge Reimbursement Statement"
 FEE_RATE = 0.18
 
 COLUMNS = [
-    "Patient (Name / DOB / Ins#)", "CPT", "DOS", "Claim ID", "Payer", "Fee Schedule",
+    "Patient (Name / DOB / Ins#)", "CPT", "DOS", "Claim ID", "Fee Schedule",
     "Total Allowed", "Paid by Insurance", "Coinsurance", "Deductible", "Copay", "Pat Resp",
     "Provider Fee", "Provider to Pay", "InfiniHealth Fee",
 ]
 
-
-
+# Provider Totals.csv columns: same headers as COLUMNS from "Total Allowed"
+# onward (CPT through Fee Schedule are dropped, Patient is replaced by Provider).
+TOTALS_CSV_COLUMNS = ["Provider"] + COLUMNS[5:]
+TOTALS_CSV_KEYS = [
+    "allowed", "paid", "coinsurance", "deductible", "copay", "pat_resp",
+    "provider_fee", "provider_to_pay", "fee",
+]
 
 DUNAEV_PROVIDER = "DUNAEV, EUGENE"
 CHUSID_PROVIDER = "CHUSID, BORIS G"
 CHUSID_FEE_SCHEDULE_SHEET = "Chusid fee schedule"
+
+HEADER_BREAKS = {
+    "Patient (Name / DOB / Ins#)": "Patient<br/>(Name / DOB / Ins#)",
+    "Claim ID": "Claim<br/>ID",
+    "Fee Schedule": "Fee<br/>Schedule",
+    "Total Allowed": "Total<br/>Allowed",
+    "Paid by Insurance": "Paid by<br/>Insurance",
+    "Coinsurance": "Coin-<br/>surance",
+    "Deductible": "Deduct-<br/>ible",
+    "Pat Resp": "Pat<br/>Resp",
+    "Provider Fee": "Provider<br/>Fee",
+    "Provider to Pay": "Provider<br/>to Pay",
+    "InfiniHealth Fee": "InfiniHealth<br/>Fee",
+}
 
 
 def load_fee_schedule(path=FEE_SCHEDULE_PATH, sheet=0):
@@ -124,21 +144,21 @@ def fetch_providers(con):
     return [row[0] for row in cur.fetchall()]
 
 
-def fetch_rows(con, provider_name, start, end):
+def fetch_rows(con, provider_name, start, end, date_field="date_of_service"):
     cur = con.cursor()
     cur.execute(
         "SELECT patient_name, patient_dob, participant_id, procedure_cpt, "
         "date_of_service, claim_id, payer_name, paid, coinsurance, "
-        "deductible, copay, pat_resp "
+        f"deductible, copay, pat_resp, {date_field} "
         "FROM billing_detail WHERE billing_provider = ?",
         (provider_name,),
     )
     rows = []
     for r in cur.fetchall():
-        dos = parse_dos(r[4])
-        if dos is None or not (start <= dos <= end):
+        filter_date = parse_dos(r[-1])
+        if filter_date is None or not (start <= filter_date <= end):
             continue
-        rows.append(r)
+        rows.append(r[:-1])
     rows.sort(key=lambda r: parse_dos(r[4]))
     return rows
 
@@ -149,7 +169,7 @@ def build_table_data(rows, fee_schedule, chusid_fee_schedule, provider_name):
         ["paid", "coinsurance", "deductible", "copay", "pat_resp", "allowed",
          "fee", "provider_fee", "provider_to_pay"], 0.0
     )
-    for (patient_name, dob, participant_id, cpt, dos, claim_id, payer,
+    for (patient_name, dob, participant_id, cpt, dos, claim_id, _payer,
          paid, coinsurance, deductible, copay, pat_resp) in rows:
         paid = paid or 0.0
         coinsurance = coinsurance or 0.0
@@ -164,7 +184,7 @@ def build_table_data(rows, fee_schedule, chusid_fee_schedule, provider_name):
 
         patient_cell = f"{patient_name or ''}\n{dob or ''}\n{participant_id or ''}"
         data.append([
-            patient_cell, cpt or "", dos or "", claim_id or "", payer or "",
+            patient_cell, cpt or "", dos or "", claim_id or "",
             scheduled_fee_cell,
             money(allowed), money(paid), money(coinsurance), money(deductible),
             money(copay), money(pat_resp), money(provider_fee),
@@ -182,28 +202,13 @@ def build_table_data(rows, fee_schedule, chusid_fee_schedule, provider_name):
         totals["provider_to_pay"] += provider_to_pay
 
     data.append([
-        "TOTAL", "", "", "", "", "",
+        "TOTAL", "", "", "", "",
         money(totals["allowed"]), money(totals["paid"]), money(totals["coinsurance"]),
         money(totals["deductible"]), money(totals["copay"]),
         money(totals["pat_resp"]), money(totals["provider_fee"]),
         money(totals["provider_to_pay"]), money(totals["fee"]),
     ])
     return data, totals
-
-
-HEADER_BREAKS = {
-    "Patient (Name / DOB / Ins#)": "Patient<br/>(Name / DOB / Ins#)",
-    "Claim ID": "Claim<br/>ID",
-    "Fee Schedule": "Fee<br/>Schedule",
-    "Total Allowed": "Total<br/>Allowed",
-    "Paid by Insurance": "Paid by<br/>Insurance",
-    "Coinsurance": "Coin-<br/>surance",
-    "Deductible": "Deduct-<br/>ible",
-    "Pat Resp": "Pat<br/>Resp",
-    "Provider Fee": "Provider<br/>Fee",
-    "Provider to Pay": "Provider<br/>to Pay",
-    "InfiniHealth Fee": "InfiniHealth<br/>Fee",
-}
 
 
 def build_pdf(provider_name, period_label, rows, fee_schedule, chusid_fee_schedule, out_path):
@@ -236,9 +241,9 @@ def build_pdf(provider_name, period_label, rows, fee_schedule, chusid_fee_schedu
     ]
 
     col_widths = [w * inch for w in (
-        1.5, 0.45, 0.55, 0.75, 1.2, 0.6,
-        0.65, 0.6, 0.58, 0.58, 0.5, 0.55,
-        0.6, 0.65, 0.65,
+        1.4, 0.45, 0.65, 0.75, 0.75,
+        0.6833, 0.7333, 0.7133, 0.7133, 0.6333, 0.6833,
+        0.7333, 0.7833, 0.7833,
     )]
     table = Table(data, colWidths=col_widths, repeatRows=1)
     style = [
@@ -267,17 +272,35 @@ def build_pdf(provider_name, period_label, rows, fee_schedule, chusid_fee_schedu
         story.append(Paragraph(line, styles["Normal"]))
 
     doc.build(story)
+    return totals
 
 
 def main():
+    filter_choice = input(
+        "Filter by: 1) Date of Service  2) Payment Date (default 1): "
+    ).strip()
+    if filter_choice == "2":
+        date_field, date_field_label = "payment_date", "Payment Date"
+    else:
+        date_field, date_field_label = "date_of_service", "Date of Service"
+    print(f"Filtering by: {date_field_label}")
+
     period_text = input(
         "Enter reporting period (calendar month as YYYY-MM, "
         "or date range as YYYY-MM-DD to YYYY-MM-DD): "
     )
     start, end = parse_period(period_text)
-    period_label = f"{start.strftime('%Y-%m-%d')} to {end.strftime('%Y-%m-%d')}"
+    period_label = (
+        f"{start.strftime('%Y-%m-%d')} to {end.strftime('%Y-%m-%d')} "
+        f"({date_field_label})"
+    )
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    date_tag = (
+        f"{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}_"
+        f"{'Payment' if date_field == 'payment_date' else 'DOS'}"
+    )
+    period_dir = os.path.join(OUTPUT_DIR, date_tag)
+    os.makedirs(period_dir, exist_ok=True)
     fee_schedule = load_fee_schedule()
     chusid_fee_schedule = load_fee_schedule(sheet=CHUSID_FEE_SCHEDULE_SHEET)
 
@@ -285,20 +308,32 @@ def main():
     providers = fetch_providers(con)
 
     generated = 0
+    provider_totals = []
     for provider_name in providers:
-        rows = fetch_rows(con, provider_name, start, end)
+        rows = fetch_rows(con, provider_name, start, end, date_field)
         if not rows:
             continue
-        date_tag = f"{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}"
-        out_path = os.path.join(
-            OUTPUT_DIR, f"{safe_filename(provider_name)}_{date_tag}.pdf"
+        out_path = os.path.join(period_dir, f"{safe_filename(provider_name)}.pdf")
+        totals = build_pdf(
+            provider_name, period_label, rows, fee_schedule, chusid_fee_schedule, out_path
         )
-        build_pdf(provider_name, period_label, rows, fee_schedule, chusid_fee_schedule, out_path)
+        provider_totals.append((provider_name, totals))
         generated += 1
         print(f"Generated: {out_path} ({len(rows)} line items)")
 
     con.close()
-    print(f"Done. {generated} provider report(s) written to '{OUTPUT_DIR}'.")
+
+    totals_csv_path = os.path.join(period_dir, "Provider Totals.csv")
+    with open(totals_csv_path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(TOTALS_CSV_COLUMNS)
+        for provider_name, totals in provider_totals:
+            writer.writerow([provider_name] + [
+                f"{totals[key]:.2f}" for key in TOTALS_CSV_KEYS
+            ])
+    print(f"Generated: {totals_csv_path}")
+
+    print(f"Done. {generated} provider report(s) written to '{period_dir}'.")
 
 
 if __name__ == "__main__":
