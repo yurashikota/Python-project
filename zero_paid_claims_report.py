@@ -22,7 +22,7 @@ REPORT_TITLE = "Service Charge Reimbursement Statement"
 FEE_RATE = 0.18
 
 ZERO_PAID_COLUMNS = [
-    "Provider", "CPT", "DOS", "Claim ID", "Fee Schedule",
+    "Provider", "Payer", "DOS", "Claim ID", "Fee Schedule",
     "Total Allowed", "Paid by Insurance", "Coinsurance", "Deductible", "Copay", "Pat Resp",
     "Provider Fee", "Provider to Pay", "InfiniHealth Fee",
 ]
@@ -94,22 +94,19 @@ def money(value):
 def fetch_zero_paid_rows(con):
     cur = con.cursor()
     cur.execute(
-        "SELECT billing_provider, procedure_cpt, date_of_service, claim_id, "
+        "SELECT billing_provider, payer_name, procedure_cpt, date_of_service, claim_id, "
         "paid, coinsurance, deductible, copay, pat_resp "
-        "FROM billing_detail WHERE COALESCE(paid, 0) = 0 "
-        "ORDER BY billing_provider, date_of_service"
+        "FROM billing_detail WHERE COALESCE(paid, 0) = 0"
     )
     return cur.fetchall()
 
 
 def build_zero_paid_table_data(rows, fee_schedule, chusid_fee_schedule):
-    data = [ZERO_PAID_COLUMNS]
-    totals = dict.fromkeys(
-        ["paid", "coinsurance", "deductible", "copay", "pat_resp", "allowed",
-         "fee", "provider_fee", "provider_to_pay"], 0.0
-    )
-    for (provider_name, cpt, dos, claim_id,
-         paid, coinsurance, deductible, copay, pat_resp) in rows:
+    # Group constituent CPT lines together by claim ID, summing their amounts
+    # into a single line per claim. Rows without a claim ID stay ungrouped.
+    groups = {}
+    for i, (provider_name, payer_name, cpt, dos, claim_id,
+            paid, coinsurance, deductible, copay, pat_resp) in enumerate(rows):
         paid = paid or 0.0
         coinsurance = coinsurance or 0.0
         deductible = deductible or 0.0
@@ -118,26 +115,43 @@ def build_zero_paid_table_data(rows, fee_schedule, chusid_fee_schedule):
         allowed = paid + pat_resp
         fee, provider_fee = compute_fees(provider_name, allowed, paid, cpt, chusid_fee_schedule)
         provider_to_pay = allowed - pat_resp - fee
-        scheduled_fee = fee_schedule.get((cpt or "").strip())
-        scheduled_fee_cell = money(scheduled_fee) if scheduled_fee else "N/A"
+        scheduled_fee = fee_schedule.get((cpt or "").strip()) or 0.0
 
+        key = claim_id or f"__row_{i}"
+        group = groups.setdefault(key, {
+            "provider": provider_name, "payer": payer_name, "dos": dos,
+            "claim_id": claim_id or "", "paid": 0.0, "coinsurance": 0.0,
+            "deductible": 0.0, "copay": 0.0, "pat_resp": 0.0, "allowed": 0.0,
+            "fee": 0.0, "provider_fee": 0.0, "provider_to_pay": 0.0, "scheduled_fee": 0.0,
+        })
+        group["paid"] += paid
+        group["coinsurance"] += coinsurance
+        group["deductible"] += deductible
+        group["copay"] += copay
+        group["pat_resp"] += pat_resp
+        group["allowed"] += allowed
+        group["fee"] += fee
+        group["provider_fee"] += provider_fee
+        group["provider_to_pay"] += provider_to_pay
+        group["scheduled_fee"] += scheduled_fee
+
+    ordered = sorted(groups.values(), key=lambda g: (g["payer"] or "", g["provider"] or ""))
+
+    data = [ZERO_PAID_COLUMNS]
+    totals = dict.fromkeys(
+        ["paid", "coinsurance", "deductible", "copay", "pat_resp", "allowed",
+         "fee", "provider_fee", "provider_to_pay"], 0.0
+    )
+    for g in ordered:
         data.append([
-            provider_name, cpt or "", dos or "", claim_id or "",
-            scheduled_fee_cell,
-            money(allowed), money(paid), money(coinsurance), money(deductible),
-            money(copay), money(pat_resp), money(provider_fee),
-            money(provider_to_pay), money(fee),
+            (g["provider"] or "")[:14], (g["payer"] or "")[:14], g["dos"] or "", g["claim_id"],
+            money(g["scheduled_fee"]) if g["scheduled_fee"] else "N/A",
+            money(g["allowed"]), money(g["paid"]), money(g["coinsurance"]), money(g["deductible"]),
+            money(g["copay"]), money(g["pat_resp"]), money(g["provider_fee"]),
+            money(g["provider_to_pay"]), money(g["fee"]),
         ])
-
-        totals["paid"] += paid
-        totals["coinsurance"] += coinsurance
-        totals["deductible"] += deductible
-        totals["copay"] += copay
-        totals["pat_resp"] += pat_resp
-        totals["allowed"] += allowed
-        totals["fee"] += fee
-        totals["provider_fee"] += provider_fee
-        totals["provider_to_pay"] += provider_to_pay
+        for key in totals:
+            totals[key] += g[key]
 
     return data, totals
 
@@ -171,9 +185,9 @@ def build_pdf(data, period_label, out_path):
     ]
 
     col_widths = [w * inch for w in (
-        1.4, 0.45, 0.65, 0.75, 0.75,
-        0.6833, 0.7333, 0.7133, 0.7133, 0.6333, 0.6833,
-        0.7333, 0.7833, 0.7833,
+        1.2, 1.1, 0.65, 0.75, 0.68,
+        0.6233, 0.6933, 0.6733, 0.6733, 0.5533, 0.6433,
+        0.6933, 0.7433, 0.7833,
     )]
     table = Table([header_row] + data[1:], colWidths=col_widths, repeatRows=1)
     style = [
